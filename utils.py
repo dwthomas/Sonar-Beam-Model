@@ -1,3 +1,4 @@
+import json
 import sys
 
 import numpy as np
@@ -204,15 +205,17 @@ def shrink_polygon(polygon, distance):
     return result if not result.is_empty else polygon  # Return original if shrinking failed
 
 
-def load_beam(extinction_file):
+def load_beam(extinction_file, n_agents):
+    print("n_agents", n_agents)
     beam = None
     if os.path.isfile(extinction_file):
         beam = pd.read_csv(extinction_file, sep = r"\s+", header=None, names= ["depth", "extinction"], index_col = "depth")
+        beam["extinction"] = beam["extinction"] * 0.9* n_agents
     else:
         extinction = []
         for pair in extinction_file.split(","):
             depth, ext = pair.strip().split()
-            extinction.append((float(depth), float(ext)))
+            extinction.append((float(depth), 0.9* n_agents * float(ext)))
         beam = pd.DataFrame(extinction, columns=["depth", "extinction"]).set_index("depth")
     return beam
 
@@ -603,6 +606,95 @@ def load_raster(filename, bbox=None):
             data = ds.read(1)
         
         return data, transform, ds.crs
+        return data, transform, ds.crs
+
+def split_plan_between_agents(map_obj, plan_gdf):
+    if plan_gdf.crs is None:
+        raise ValueError("Plan GeoDataFrame must have a coordinate reference system.")
+    if len(plan_gdf) != 1 or not isinstance(plan_gdf.geometry.iloc[0], LineString):
+        raise ValueError("Plan GeoDataFrame must contain exactly one LineString.")
+
+    plan_wgs84 = plan_gdf.to_crs(wgs84)
+    metric = metric_crs(plan_wgs84.geometry.iloc[0].centroid.x)
+    line = plan_gdf.to_crs(metric).geometry.iloc[0]
+    coordinates = [np.asarray(coord[:2], dtype=float) for coord in line.coords]
+    coordinates = [
+        coord
+        for index, coord in enumerate(coordinates)
+        if index == 0 or np.linalg.norm(coord - coordinates[index - 1]) > 0
+    ]
+    if len(coordinates) < 2:
+        raise ValueError("Plan LineString must contain at least two distinct points.")
+
+    to_wgs84 = Transformer.from_crs(metric, wgs84, always_xy=True)
+    segments = []
+    for start, end in zip(coordinates[:-1], coordinates[1:]):
+        direction = end - start
+        length = np.linalg.norm(direction)
+        if length == 0:
+            continue
+        direction /= length
+        normal = np.array([-direction[1], direction[0]])
+        midpoint = (start + end) / 2
+        lon, lat = to_wgs84.transform(midpoint[0], midpoint[1])
+        half_width = 0.9 * float(map_obj.width_at(Point(lon, lat))) / 4
+        if not np.isfinite(half_width) or half_width < 0:
+            raise ValueError("Map returned an invalid beam width for the plan.")
+        segments.append(
+            {
+                "start": start,
+                "end": end,
+                "direction": direction,
+                "normal": normal,
+                "half_width": half_width,
+            }
+        )
+
+    if not segments:
+        raise ValueError("Plan LineString must contain at least one nonzero segment.")
+
+    def cross_2d(first, second):
+        return first[0] * second[1] - first[1] * second[0]
+
+    def offset_path(side):
+        first = segments[0]
+        points = [first["start"] + side * first["half_width"] * first["normal"]]
+        for previous, following in zip(segments[:-1], segments[1:]):
+            vertex = previous["end"]
+            previous_end = (
+                vertex + side * previous["half_width"] * previous["normal"]
+            )
+            following_start = (
+                vertex + side * following["half_width"] * following["normal"]
+            )
+            cross = cross_2d(previous["direction"], following["direction"])
+            if abs(cross) < 1e-10:
+                if np.linalg.norm(previous_end - following_start) < 1e-8:
+                    points.append((previous_end + following_start) / 2)
+                else:
+                    points.extend([previous_end, following_start])
+                continue
+
+            delta = following_start - previous_end
+            distance = cross_2d(delta, following["direction"]) / cross
+            join = previous_end + distance * previous["direction"]
+            miter_limit = 10 * max(
+                previous["half_width"], following["half_width"], 1.0
+            )
+            if np.linalg.norm(join - vertex) > miter_limit:
+                points.extend([previous_end, following_start])
+            else:
+                points.append(join)
+
+        last = segments[-1]
+        points.append(last["end"] + side * last["half_width"] * last["normal"])
+        return LineString(points)
+
+    offsets_metric = [offset_path(1), offset_path(-1)]
+    offsets_wgs84 = gpd.GeoSeries(offsets_metric, crs=metric).to_crs(wgs84)
+    result = gpd.GeoDataFrame(geometry=offsets_wgs84, crs=wgs84)
+    return json.loads(result.to_json())
+
 
 def preprocess_map(raster_filepath, extinction_file = "EM302nautilus.txt"):
     beam = load_beam(extinction_file)
@@ -611,10 +703,15 @@ def preprocess_map(raster_filepath, extinction_file = "EM302nautilus.txt"):
 
 
 class Map:
-    def __init__(self, mask, gebco_folder, extinction_file = "EM302nautilus.txt", unmapped_raster_path="gebco_raster_2026/gebco_2026_unmapped.tiff"):
+    def __init__(self, mask, gebco_folder, extinction_file = "EM302nautilus.txt", unmapped_raster_path="gebco_raster_2026/gebco_2026_unmapped.tiff", n_agents = 1):
         #print to stderr loading beam
         print("Loading beam data...", file=sys.stderr)
-        self.beam = load_beam(extinction_file)
+        self.beam = load_beam(extinction_file, n_agents)
+        beam_extinction = (
+            self.beam["extinction"].sort_index().interpolate(method="index").ffill()
+        )
+        self._beam_depths = beam_extinction.index.to_numpy(dtype=float)
+        self._beam_extinctions = beam_extinction.to_numpy(dtype=float)
         print("Loading GEBCO TID Raster...", file=sys.stderr)
         tid_files = glob.glob(os.path.join(gebco_folder, "*tid*"))
         self.land_raster, self.land_transform, self.land_crs = load_gebco_region(tid_files, mask)
@@ -636,6 +733,9 @@ class Map:
         print("Loading GEBCO Depth Raster...", file=sys.stderr)
         depth_files = glob.glob(os.path.join(gebco_folder, "*sub_ice*"))
         self.depth_raster, self.depth_transform, self.depth_crs = load_gebco_region(depth_files, mask)
+        self._wgs84_to_depth = Transformer.from_crs(
+            wgs84, self.depth_crs, always_xy=True
+        )
         # with rasterio.open(
         #     "tmpdepth.tif",
         #     "w",
@@ -1026,13 +1126,7 @@ class Map:
 
 
     def index_of(self, point):
-        transformer = Transformer.from_crs(
-            wgs84,
-            self.depth_crs,
-            always_xy=True
-        )
-
-        x, y = transformer.transform(point.x, point.y)
+        x, y = self._wgs84_to_depth.transform(point.x, point.y)
 
         # Convert to row/col in window
         row, col = rowcol(self.depth_transform, x, y)
@@ -1103,23 +1197,41 @@ class Map:
         # print( "depth", self.depth_raster[row, col])
         return self.depth_raster[row, col]
 
-    def width_at_depth(self, depth):
+    def width_at_depth(self, depth, multiplier=1.0):
         depth= -depth
-        s = self.beam["extinction"]
-        s2 = s.reindex(s.index.union([depth])).sort_index()   
-        extinction = s2.interpolate(method='index').loc[depth]
-        result = depth * extinction
+        if not np.isfinite(depth) or not len(self._beam_depths):
+            return 0.0
+        extinction = np.interp(
+            depth, self._beam_depths, self._beam_extinctions, left=np.nan
+        )
+        result = depth * extinction * multiplier
         if not np.isfinite(result):
             return 0.0
             raise ValueError(f"Non-finite width calculated at point {point}. Depth: {depth}, Extinction: {extinction}")
         return result
 
-    def width_at(self, point):
+    def width_at(self, point, multiplier=1.0):
         depth = self.depth_at(point)
-        return self.width_at_depth(depth)
+        return self.width_at_depth(depth, multiplier)
+
+    def widths_at(self, coordinates, multiplier=1.0):
+        coordinates = np.asarray(coordinates, dtype=float)
+        if not coordinates.size:
+            return np.empty(0, dtype=float)
+
+        x, y = self._wgs84_to_depth.transform(coordinates[:, 0], coordinates[:, 1])
+        rows, cols = rowcol(self.depth_transform, x, y)
+        rows = np.minimum(np.asarray(rows, dtype=int), self.depth_raster.shape[0] - 1)
+        cols = np.minimum(np.asarray(cols, dtype=int), self.depth_raster.shape[1] - 1)
+        depths = self.depth_raster[rows, cols]
+        return np.fromiter(
+            (self.width_at_depth(depth, multiplier) for depth in depths),
+            dtype=float,
+            count=len(depths),
+        )
 
 
-    def survey_line(self, line, step = 1000):
+    def survey_line(self, line, step = 1000, width_multiplier=1.0):
         gdf_m = line
         # print("segment", line.to_crs(wgs84).geometry.iloc[0])
         line_m = gdf_m.geometry.iloc[0]
@@ -1159,7 +1271,7 @@ class Map:
             lon, lat = to_wgs84.transform(p.x, p.y)
             p_wgs84 = Point(lon, lat)
             try:
-                w = self.width_at(p_wgs84) / 2.0   # meters
+                w = self.width_at(p_wgs84, width_multiplier) / 2.0   # meters
                 # print("width",p_wgs84, w)
             except:
                 continue
@@ -1182,37 +1294,100 @@ class Map:
         rights = gpd.GeoDataFrame(geometry = [LineString(list(right_pts))], crs = line.crs).to_crs(wgs84)
         return poly_gdf, lefts, rights
 
-    def simple_survey_line(self, line):
-        # print("line", line.to_crs(wgs84).to_json())
-        segments = [
-            LineString([start, end])
-            for l in line.geometry
-            for part in (l.geoms if hasattr(l, 'geoms') else [l])
-            for start, end in zip(part.coords[:-1], part.coords[1:])
-        ]
-        segments_gdf = gpd.GeoDataFrame(geometry=segments, crs=line.crs)
-        segmented = []
+    def simple_survey_line(self, line, width_multiplier=1.0):
+        to_wgs84 = Transformer.from_crs(line.crs, wgs84, always_xy=True)
+        segment_data = []
+        sample_coordinates = []
+        sample_normals = []
+        endpoint_coordinates = []
 
-        for segment in segments_gdf.geometry:
-            
-            segment = gpd.GeoDataFrame(geometry=[segment], crs=line.crs)
-            # print("seg", segment.to_crs(wgs84).geometry.iloc[0])
-            poly, _, _ = self.survey_line(segment)
-            # print("poly", poly.to_crs(wgs84).to_json())
-            segmented.append(poly.to_crs(line.crs))
-            final_point_wgs84 = segment.to_crs(wgs84).geometry.iloc[0].coords[-1]
-            final_point = segment.geometry.iloc[0].coords[-1]
-            width = self.width_at(Point(final_point_wgs84))
-            endcircle = Point(final_point).buffer(width/2)
-            endcircle_gdf = gpd.GeoDataFrame(geometry=[endcircle], crs=line.crs)
-            segmented.append(endcircle_gdf.to_crs(line.crs))
+        for geometry in line.geometry:
+            for part in (geometry.geoms if hasattr(geometry, "geoms") else [geometry]):
+                for start, end in zip(part.coords[:-1], part.coords[1:]):
+                    segment = LineString([start, end])
+                    end = np.asarray(segment.coords[-1][:2], dtype=float)
+                    length = segment.length
+                    endpoint_coordinates.append(end)
 
-        segmented = gpd.GeoDataFrame(geometry = pd.concat(segmented).geometry, crs = line.crs)
-        # print("segmented", segmented.to_crs(wgs84).to_json())
+                    if length == 0:
+                        continue
 
+                    distances = np.append(np.arange(0, length, 1000), length)
+                    sample_start = len(sample_coordinates)
+                    for distance in distances:
+                        point = segment.interpolate(distance)
+                        previous = segment.interpolate(max(distance - 1.0, 0))
+                        following = segment.interpolate(min(distance + 1.0, length))
+                        tangent = np.array(
+                            [following.x - previous.x, following.y - previous.y]
+                        )
+                        tangent_length = np.linalg.norm(tangent)
+                        if not np.isfinite(tangent_length) or tangent_length == 0:
+                            continue
+                        tangent /= tangent_length
+                        sample_coordinates.append((point.x, point.y))
+                        sample_normals.append((-tangent[1], tangent[0]))
+                    segment_data.append(
+                        (sample_start, len(sample_coordinates) - sample_start)
+                    )
+
+        sample_coordinates = np.asarray(sample_coordinates, dtype=float).reshape(-1, 2)
+        sample_normals = np.asarray(sample_normals, dtype=float).reshape(-1, 2)
+        endpoint_coordinates = np.asarray(endpoint_coordinates, dtype=float).reshape(-1, 2)
+        geometries = []
+
+        if len(sample_coordinates):
+            sample_widths = np.fromiter(
+                (
+                    self.width_at(
+                        Point(*to_wgs84.transform(x, y)), width_multiplier
+                    )
+                    / 2
+                    for x, y in sample_coordinates
+                ),
+                dtype=float,
+                count=len(sample_coordinates),
+            )
+
+            for sample_start, sample_count in segment_data:
+                segment_samples = sample_coordinates[
+                    sample_start : sample_start + sample_count
+                ]
+                segment_normals = sample_normals[
+                    sample_start : sample_start + sample_count
+                ]
+                segment_widths = sample_widths[
+                    sample_start : sample_start + sample_count
+                ]
+                left = segment_samples + segment_widths[:, None] * segment_normals
+                right = segment_samples - segment_widths[:, None] * segment_normals
+                valid = np.isfinite(left).all(axis=1) & np.isfinite(right).all(axis=1)
+                geometries.append(
+                    Polygon(np.concatenate((left[valid], right[valid][::-1])))
+                )
+
+        if len(endpoint_coordinates):
+            endpoint_widths = np.fromiter(
+                (
+                    self.width_at(
+                        Point(*to_wgs84.transform(x, y)), width_multiplier
+                    )
+                    for x, y in endpoint_coordinates
+                ),
+                dtype=float,
+                count=len(endpoint_coordinates),
+            )
+            geometries.extend(
+                Point(endpoint).buffer(width / 2)
+                for endpoint, width in zip(endpoint_coordinates, endpoint_widths)
+            )
+
+        segmented = gpd.GeoSeries(geometries, crs=line.crs)
+        segmented = segmented.to_crs(wgs84).to_crs(line.crs)
         segmented_union = segmented.union_all()
-        segmented = gpd.GeoDataFrame(geometry=[segmented_union], crs=line.crs).to_crs(wgs84)
-        return segmented
+        return gpd.GeoDataFrame(
+            geometry=[segmented_union], crs=line.crs
+        ).to_crs(wgs84)
         
 
     def survey_line_3D(self, line):
